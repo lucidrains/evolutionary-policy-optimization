@@ -5,8 +5,8 @@
 #     "fire", "mujoco>=3.12,<4.0", "mlx", "numpy", "torch", "tqdm", "einops",
 #     "imageio", "imageio-ffmpeg", "matplotlib", "pillow",
 #     "evolutionary-policy-optimization",
-#     "mujoco_warp_lucidrains_fork[mlx]>=0.0.8",
-#     "x-mlps-pytorch>=0.7.0",
+#     "mujoco_warp_lucidrains_fork[mlx]>=0.0.9",
+#     "x-mlps-pytorch>=0.7.2",
 #     "env-ssl-wrapper>=0.5.13",
 #     "x-ppo>=0.1.0",
 #     "setuptools",
@@ -87,15 +87,20 @@ ACTION_SCALE = np.array([
 POLICY_RANGE = (-1.0, 1.0)
 ACTION_INTERFACE_RANGE = (-1.5, 1.5)
 
-# 16x16 rgb head camera
+# 16x16 rgb head camera(s) (single eye or two-eye stereoscopic)
 
 VISION_H = 16
 VISION_W = 16
 VISION_C = 3
+STEREO_CAMERAS = ('head_camera_left', 'head_camera_right')
+STEREO_BASELINE = 0.06
 VISION_SHAPE = (VISION_C, VISION_H, VISION_W)
-VISION_DIM = VISION_C * VISION_H * VISION_W
+STEREO_VISION_SHAPE = (len(STEREO_CAMERAS), VISION_C, VISION_H, VISION_W)
 HEAD_CAM_FOVY = 75.0
 HEAD_CAM_PITCH_DOWN_DEG = 12.0
+
+def is_stereo_shape(vision_shape):
+    return vision_shape is not None and len(vision_shape) == 4 and int(vision_shape[0]) > 1
 
 # cpg gait & steering
 
@@ -228,16 +233,29 @@ def head_camera_quat(pitch_down_deg = HEAD_CAM_PITCH_DOWN_DEG):
     qp = np.array([math.cos(0.5 * p), math.sin(0.5 * p), 0.0, 0.0])
     return quat_mul(q0, qp)
 
-def compile_vision_avoid_model(mjcf_path = MJCF, kp_mult = KP_MULT, kv = KV):
+def compile_vision_avoid_model(mjcf_path = MJCF, kp_mult = KP_MULT, kv = KV, stereo_baseline = STEREO_BASELINE):
     spec = mujoco.MjSpec.from_file(str(mjcf_path))
 
-    # forward head camera
+    # forward head camera + left/right stereoscopic eye pair on jaw_soft (+Y left, -Y right)
 
     q_cam = head_camera_quat()
+    head_cam_pos = None
     for cam in spec.cameras:
         if cam.name == 'head_camera':
             cam.quat[:] = q_cam
             cam.fovy = HEAD_CAM_FOVY
+            head_cam_pos = cam.pos.copy()
+
+    if head_cam_pos is not None:
+        assert stereo_baseline >= 0.0
+        half_base = 0.5 * float(stereo_baseline)
+        jaw = spec.body('jaw_soft')
+        for cname, dy in zip(STEREO_CAMERAS, (+half_base, -half_base)):
+            c = jaw.add_camera()
+            c.name = cname
+            c.pos[:] = [head_cam_pos[0], head_cam_pos[1] + dy, head_cam_pos[2]]
+            c.quat[:] = q_cam
+            c.fovy = HEAD_CAM_FOVY
 
     # invisible obstacle-contact capsules (contype=4, conaffinity=8)
 
@@ -282,9 +300,10 @@ def compile_vision_avoid_model(mjcf_path = MJCF, kp_mult = KP_MULT, kv = KV):
 # mlx physics + metal 16x16 vision engine
 
 class MicroduckVisionEngine(BatchedEngine):
-    def __init__(self, model, nworld, coop = True):
+    def __init__(self, model, nworld, coop = True, stereo = True):
         super().__init__(model, nworld = nworld, coop = coop, tree = False)
         self.model = model
+        self.stereo = bool(stereo)
         self._geom_pos_table = np.broadcast_to(
             model.geom_pos[None].astype(np.float32), (nworld, model.ngeom, 3)
         ).copy()
@@ -300,7 +319,7 @@ class MicroduckVisionEngine(BatchedEngine):
         ]
 
         cam_kw = dict(
-            camera = 'head_camera',
+            camera = STEREO_CAMERAS if self.stereo else 'head_camera',
             width = VISION_W,
             height = VISION_H,
             checker_scale = 4.0,
@@ -465,6 +484,8 @@ class MicroduckVisionAvoidEnv:
         blind = False,
         hide_obstacles_in_vision = False,
         use_vision = True,
+        stereo = True,
+        stereo_baseline = STEREO_BASELINE,
         obstacles_only = False,
         curriculum = 'auto',
         coop = True,
@@ -475,11 +496,14 @@ class MicroduckVisionAvoidEnv:
         self.blind = bool(blind)
         self.hide_obstacles_in_vision = bool(hide_obstacles_in_vision)
         self.use_vision = bool(use_vision)
+        self.stereo = bool(stereo) and self.use_vision
+        self.stereo_baseline = float(stereo_baseline)
+        self.num_views = len(STEREO_CAMERAS) if self.stereo else 1
         self.obstacles_only = bool(obstacles_only)
         self.curriculum = curriculum
 
-        self.model = compile_vision_avoid_model()
-        self.eng = MicroduckVisionEngine(self.model, nworld = self.num_envs, coop = coop)
+        self.model = compile_vision_avoid_model(stereo_baseline = self.stereo_baseline)
+        self.eng = MicroduckVisionEngine(self.model, nworld = self.num_envs, coop = coop, stereo = self.stereo)
 
         self.nv = self.model.nv
         self.joint_dim = self.model.nu
@@ -490,11 +514,12 @@ class MicroduckVisionAvoidEnv:
             high = np.full(self.action_dim, 1.0, np.float32),
         )
 
-        # proprio (53d) + 16x16x3 rgb (768d) = 821d; zero obstacle or (x, y) coords in proprio
+        # proprio (53d) + 16x16x3 rgb (768d mono or 1536d stereo); zero obstacle or (x, y) coords in proprio
 
         self.proprio_dim = 3 + 3 + self.joint_dim * 2 + self.action_dim + 4
-        self.vision_shape = VISION_SHAPE if self.use_vision else None
-        self.obs_dim = self.proprio_dim + (VISION_DIM if self.use_vision else 0)
+        self.vision_shape = (STEREO_VISION_SHAPE if self.stereo else VISION_SHAPE) if self.use_vision else None
+        self.vision_dim = int(math.prod(self.vision_shape)) if self.vision_shape is not None else 0
+        self.obs_dim = self.proprio_dim + self.vision_dim
 
         stand = self.model.key('STAND')
         self.home_qpos = stand.qpos.copy()
@@ -537,7 +562,8 @@ class MicroduckVisionAvoidEnv:
         self._crashed = np.zeros(n, bool)
 
         self._obs = np.zeros((n, self.obs_dim), np.float32)
-        self._last_rgb = np.zeros((n, VISION_H, VISION_W, VISION_C), np.float32)
+        rgb_shape = (n, self.num_views, VISION_H, VISION_W, VISION_C) if self.stereo else (n, VISION_H, VISION_W, VISION_C)
+        self._last_rgb = np.zeros(rgb_shape, np.float32)
         self._active = np.arange(n, dtype = np.int64)
         self._pending_resets: dict[int, dict] = {}
 
@@ -601,9 +627,10 @@ class MicroduckVisionAvoidEnv:
             return proprio
 
         if self.blind:
-            vis = np.full((len(qpos), VISION_DIM), 0.5, dtype = np.float32)
+            vis = np.full((len(qpos), self.vision_dim), 0.5, dtype = np.float32)
         else:
-            vis = rearrange(rgb_hwc, 'b h w c -> b (c h w)').astype(np.float32)
+            pattern = 'b v h w c -> b (v c h w)' if self.stereo else 'b h w c -> b (c h w)'
+            vis = rearrange(rgb_hwc, pattern).astype(np.float32)
 
         return np.concatenate([proprio, vis], axis = -1)
 
@@ -915,47 +942,54 @@ class MicroduckVisionAvoidEnv:
 # proprio + VisionSimba encoder (from x-mlps-pytorch)
 
 class ProprioVisionEncoder(Module):
-    def __init__(self, dim_state, dim, vision_shape = VISION_SHAPE, vision_kwargs = dict()):
+    def __init__(self, dim_state, dim, vision_shape = STEREO_VISION_SHAPE, vision_kwargs = dict()):
         super().__init__()
-        c, h, w = vision_shape
-        self.vision_shape = (int(c), int(h), int(w))
-        self.dim_vision = int(c) * int(h) * int(w)
+        *maybe_v, c, h, w = map(int, vision_shape)
+        assert len(maybe_v) <= 1
+        self.num_views = maybe_v[0] if maybe_v else 1
+        self.vision_shape = (*maybe_v, c, h, w)
+
+        self.dim_vision = int(math.prod(self.vision_shape))
         self.dim_proprio = dim_state - self.dim_vision
         assert self.dim_proprio >= 0
 
         vkw = dict(vision_kwargs)
         self.fusion = vkw.pop('fusion', 'concat')
         assert self.fusion in ('concat', 'residual')
+        vkw.setdefault('num_views', self.num_views)
 
         self.vision_encoder = VisionSimba(
-            channels = self.vision_shape[0],
+            channels = c,
             dim_out = dim,
-            image_size = (self.vision_shape[1], self.vision_shape[2]),
+            image_size = (h, w),
             **vkw
         )
+        assert not (self.num_views > 1 and self.vision_encoder.combine_views == 'stack')
+        vision_dim = self.vision_encoder.dim_out
 
         if self.dim_proprio > 0:
             self.proprio_encoder = Sequential(Linear(self.dim_proprio, dim), nn.SiLU())
-            self.vision_norm = RMSNorm(dim)
+            self.vision_norm = RMSNorm(vision_dim)
 
             if self.fusion == 'concat':
                 self.proprio_norm = RMSNorm(dim)
-                self.fuse = Sequential(Linear(dim * 2, dim), nn.SiLU())
+                self.fuse = Sequential(Linear(dim + vision_dim, dim), nn.SiLU())
             else:
                 self.proprio_norm = None
-                self.fuse = Linear(dim, dim, bias = False)
-                nn.init.normal_(self.fuse.weight, std = 0.02)
+                self.fuse = Linear(vision_dim, dim, bias = False)
+                nn.init.normal_(self.fuse.weight, std = 0.02 * math.sqrt(dim / vision_dim))
         else:
             self.proprio_encoder = None
+            self.vision_proj = Linear(vision_dim, dim) if vision_dim != dim else nn.Identity()
 
     def _encode_vision(self, vision):
-        c, h, w = self.vision_shape
-        img = rearrange(vision, '... (c h w) -> ... c h w', c = c, h = h, w = w) if vision.shape[-1] == self.dim_vision else vision
-        return self.vision_encoder(img * 2. - 1.)
+        if vision.shape[-1] == self.dim_vision:
+            vision = vision.unflatten(-1, self.vision_shape)
+        return self.vision_encoder(vision * 2. - 1.)
 
     def forward(self, state):
         if self.dim_proprio == 0:
-            return self._encode_vision(state)
+            return self.vision_proj(self._encode_vision(state))
 
         proprio, vision = state[..., :self.dim_proprio], state[..., self.dim_proprio:]
         p_raw = self.proprio_encoder(proprio)
@@ -973,8 +1007,16 @@ def resolve_device(device = 'auto'):
         return torch.device('mps' if torch.backends.mps.is_available() else 'cpu')
     return torch.device(device)
 
-def make_vision_kwargs(coord_conv = False, vision_fusion = 'concat', pool_weight = None):
-    return dict(
+def make_vision_kwargs(
+    coord_conv = False,
+    vision_fusion = 'concat',
+    pool_weight = None,
+    stereo = True,
+    stereo_share_params = True,
+    stereo_combine = 'concat',
+    stereo_view_embed = 'add',
+):
+    kw = dict(
         fusion = vision_fusion,
         dim = 32,
         depth = 2,
@@ -983,6 +1025,15 @@ def make_vision_kwargs(coord_conv = False, vision_fusion = 'concat', pool_weight
         coord_conv = coord_conv,
         pool_weight = pool_weight,
     )
+    if stereo:
+        assert stereo_combine in ('concat', 'mean', 'sum', 'attn')
+        kw.update(
+            num_views = len(STEREO_CAMERAS),
+            share_params = bool(stereo_share_params),
+            combine_views = stereo_combine,
+            view_embed_mode = stereo_view_embed,
+        )
+    return kw
 
 def build_vision_agent(
     obs_dim,
@@ -995,7 +1046,7 @@ def build_vision_agent(
     actor_mlp_depth = 2,
     critic_dim = 128,
     critic_mlp_depth = 2,
-    vision_shape = VISION_SHAPE,
+    vision_shape = STEREO_VISION_SHAPE,
     vision_kwargs = dict(),
     agent_kwargs = dict(),
 ):
@@ -1067,7 +1118,7 @@ def init_agent(agent, resume_from = '', init_from_proprio = ''):
             nn.init.zeros_(m.weight)
     return 'fresh (zeroed action head)'
 
-def save_checkpoint(agent, path, *, obs_dim, vision_shape, vision_kwargs, best_latent):
+def save_checkpoint(agent, path, *, obs_dim, vision_shape, vision_kwargs, best_latent, stereo_baseline = STEREO_BASELINE):
     agent.save(path, overwrite = True)
     pkg = torch.load(str(path), map_location = 'cpu', weights_only = True)
     pkg.update(
@@ -1075,6 +1126,7 @@ def save_checkpoint(agent, path, *, obs_dim, vision_shape, vision_kwargs, best_l
         vision_shape = list(vision_shape) if vision_shape is not None else None,
         vision_kwargs = dict(vision_kwargs),
         best_latent = int(best_latent),
+        stereo_baseline = float(stereo_baseline),
     )
     torch.save(pkg, str(path))
 
@@ -1255,38 +1307,71 @@ def render_topdown_minimap(size, trail_xy, duck_x, duck_y, duck_yaw, obs_pos, ob
 
     return canvas
 
+def upscale_pixel_grid(rgb, tile_size, blind = False):
+    u8 = np.full((VISION_H, VISION_W, 3), 128, dtype = np.uint8) if blind else np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+    scale = tile_size // VISION_H
+    up = np.repeat(np.repeat(u8, scale, axis = 0), scale, axis = 1)
+    up[::scale, :, :] = (up[::scale, :, :].astype(np.int32) * 78 // 100).astype(np.uint8)
+    up[:, ::scale, :] = (up[:, ::scale, :].astype(np.int32) * 78 // 100).astype(np.uint8)
+    return up
+
 def compose_frame(chase_rgb, head_hr_rgb, eye_rgb, minimap_rgb, *, title, duck_x, steer_val, cleared, crashed, blind = False, hide_obstacles = False):
     H, W = chase_rgb.shape[:2]
+    is_stereo = eye_rgb.ndim == 4
     frame = np.full((H, W + PANEL_W, 3), (18, 22, 30), dtype = np.uint8)
     frame[:, :W] = chase_rgb
 
-    # high-res head cam pip
+    # high-res head cam pip (single eye or stereo L | R pair)
 
-    pip_h, pip_w = head_hr_rgb.shape[:2]
-    frame[10:14 + pip_h, 10:14 + pip_w] = (230, 235, 245)
-    frame[12:12 + pip_h, 12:12 + pip_w] = head_hr_rgb
-    draw_text(frame, 'HEAD CAM', (14, 16 + pip_h), (240, 245, 255))
+    hr_views = head_hr_rgb if is_stereo else (head_hr_rgb,)
+    hr_labels = ('LEFT EYE', 'RIGHT EYE') if is_stereo else ('HEAD CAM',)
+    pip_h, pip_w = hr_views[0].shape[:2]
+    gap = 4 if is_stereo else 0
+    total_w = pip_w * len(hr_views) + gap * (len(hr_views) - 1)
+    frame[10:14 + pip_h, 10:14 + total_w] = (230, 235, 245)
+    for i, (hr, label) in enumerate(zip(hr_views, hr_labels)):
+        x0 = 12 + i * (pip_w + gap)
+        if i > 0:
+            frame[12:12 + pip_h, x0 - gap:x0] = (30, 36, 46)
+        frame[12:12 + pip_h, x0:x0 + pip_w] = hr
+        draw_text(frame, label, (x0 + 2, 16 + pip_h), (240, 245, 255))
 
     # bottom status banner
 
     frame[H - 26:H, :W] = (frame[H - 26:H, :W].astype(np.int32) * 35 // 100).astype(np.uint8)
-    status = 'CRASH' if crashed else ('NO-OBS' if hide_obstacles else ('BLIND' if blind else 'VISION'))
+    status = 'CRASH' if crashed else ('NO-OBS' if hide_obstacles else ('BLIND' if blind else ('STEREO' if is_stereo else 'VISION')))
     scol = (255, 90, 90) if crashed else ((255, 195, 70) if (blind or hide_obstacles) else (110, 245, 145))
     draw_text(frame, f'{title}   X:{duck_x:+.2f}m   CLR:{cleared}', (12, H - 19), (235, 240, 245))
     draw_text(frame, status, (W - 76, H - 19), scol)
 
-    # exact 16x16 network input (14x integer upscale with 1px pixel grid)
+    # exact 16x16 network input(s) (integer upscale with 1px pixel grid)
 
+    border_col = (220, 140, 70) if blind else (90, 180, 220)
     px0 = W + (PANEL_W - EYE_TILE) // 2
-    draw_text(frame, '16x16 DUCK VIEW', (px0 + 54, 8), (130, 220, 255))
-    eye_u8 = np.full((VISION_H, VISION_W, 3), 128, dtype = np.uint8) if blind else np.clip(eye_rgb * 255.0, 0, 255).astype(np.uint8)
-    scale = EYE_TILE // VISION_H
-    up = np.repeat(np.repeat(eye_u8, scale, axis = 0), scale, axis = 1)
-    up[::scale, :, :] = (up[::scale, :, :].astype(np.int32) * 78 // 100).astype(np.uint8)
-    up[:, ::scale, :] = (up[:, ::scale, :].astype(np.int32) * 78 // 100).astype(np.uint8)
     y_eye = 26
-    frame[y_eye - 2:y_eye + EYE_TILE + 2, px0 - 2:px0 + EYE_TILE + 2] = (220, 140, 70) if blind else (90, 180, 220)
-    frame[y_eye:y_eye + EYE_TILE, px0:px0 + EYE_TILE] = up
+
+    if is_stereo:
+        tile = 128
+        gap = 8
+        sx0 = W + (PANEL_W - (tile * 2 + gap)) // 2
+        draw_text(frame, '16x16 STEREO (L | R)', (W + 76, 8), (130, 220, 255))
+        for ei, label in enumerate(('L', 'R')):
+            ex = sx0 + ei * (tile + gap)
+            frame[y_eye - 2:y_eye + tile + 2, ex - 2:ex + tile + 2] = border_col
+            frame[y_eye:y_eye + tile, ex:ex + tile] = upscale_pixel_grid(eye_rgb[ei], tile, blind = blind)
+            draw_text(frame, label, (ex + tile // 2 - 3, y_eye + tile + 4), (175, 210, 235))
+
+        # live |L - R| stereo parallax map
+        diff_sz = 64
+        dx0, dy0 = W + (PANEL_W - diff_sz) // 2, y_eye + tile + 32
+        draw_text(frame, '|L-R| PARALLAX', (W + 96, dy0 - 14), (180, 200, 220))
+        diff_rgb = np.zeros((VISION_H, VISION_W, 3), dtype = np.float32) if blind else np.clip(np.abs(eye_rgb[0] - eye_rgb[1]) * 2.5, 0.0, 1.0)
+        frame[dy0 - 2:dy0 + diff_sz + 2, dx0 - 2:dx0 + diff_sz + 2] = (110, 130, 160)
+        frame[dy0:dy0 + diff_sz, dx0:dx0 + diff_sz] = upscale_pixel_grid(diff_rgb, diff_sz)
+    else:
+        draw_text(frame, '16x16 DUCK VIEW', (px0 + 54, 8), (130, 220, 255))
+        frame[y_eye - 2:y_eye + EYE_TILE + 2, px0 - 2:px0 + EYE_TILE + 2] = border_col
+        frame[y_eye:y_eye + EYE_TILE, px0:px0 + EYE_TILE] = upscale_pixel_grid(eye_rgb, EYE_TILE, blind = blind)
 
     # steering indicator bar
 
@@ -1310,8 +1395,8 @@ def compose_frame(chase_rgb, head_hr_rgb, eye_rgb, minimap_rgb, *, title, duck_x
     return frame
 
 @torch.no_grad()
-def rollout_and_render_episode(agent, *, obs_pos, obs_active, title = 'AVOID', horizon = 350, latent_id = 0, latent = None, blind = False, hide_obstacles_in_vision = False, out_mp4 = None):
-    env = MicroduckVisionAvoidEnv(num_envs = 1, horizon = horizon, seed = 0, blind = blind, hide_obstacles_in_vision = hide_obstacles_in_vision)
+def rollout_and_render_episode(agent, *, obs_pos, obs_active, title = 'AVOID', horizon = 350, latent_id = 0, latent = None, blind = False, hide_obstacles_in_vision = False, stereo = True, stereo_baseline = STEREO_BASELINE, out_mp4 = None):
+    env = MicroduckVisionAvoidEnv(num_envs = 1, horizon = horizon, seed = 0, blind = blind, hide_obstacles_in_vision = hide_obstacles_in_vision, stereo = stereo, stereo_baseline = stereo_baseline)
     env._apply_specs([0], [dict(mode = 'custom', target = 1.5, scale = 0.0)], custom_obstacles = [(obs_pos, obs_active)])
 
     m = env.model
@@ -1332,15 +1417,19 @@ def rollout_and_render_episode(agent, *, obs_pos, obs_active, title = 'AVOID', h
     cleared, crashed = 0, False
     agent.eval()
 
+    def render_head(cam_name):
+        head_rend.update_scene(d, camera = cam_name)
+        return head_rend.render().copy()
+
     def snap(q, steer_v, yaw_v):
         d.qpos[:] = q
         mujoco.mj_forward(m, d)
         cam.lookat[:] = [float(q[0]) + 0.30, float(q[1]) * 0.4, 0.14]
         chase_rend.update_scene(d, camera = cam)
-        head_rend.update_scene(d, camera = 'head_camera')
+        head_hr = tuple(render_head(c) for c in STEREO_CAMERAS) if stereo else render_head('head_camera')
         mm = render_topdown_minimap(196, trail_xy, float(q[0]), float(q[1]), yaw_v, obs_pos, obs_active, crashed)
         return compose_frame(
-            chase_rend.render(), head_rend.render(), env._last_rgb[0].copy(), mm,
+            chase_rend.render(), head_hr, env._last_rgb[0].copy(), mm,
             title = title, duck_x = float(q[0]), steer_val = steer_v,
             cleared = cleared, crashed = crashed, blind = blind, hide_obstacles = hide_obstacles_in_vision,
         )
@@ -1376,7 +1465,7 @@ def rollout_and_render_episode(agent, *, obs_pos, obs_active, title = 'AVOID', h
 
     return frames, trace, dict(x = trace[-1]['x'], cleared = cleared, crashed = crashed, steps = len(trace))
 
-def save_storyboard(out_png, scenario_results, vis_metrics, blind_metrics):
+def save_storyboard(out_png, scenario_results, vis_metrics, blind_metrics, stereo = True):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -1425,7 +1514,7 @@ def save_storyboard(out_png, scenario_results, vis_metrics, blind_metrics):
     v_vals = [vis_metrics[k] for k in keys]
     b_vals = [blind_metrics[k] for k in keys]
     idx, w = np.arange(len(names)), 0.36
-    ax_bar.bar(idx - w / 2, v_vals, w, color = '#4ade80', label = '16x16 Vision')
+    ax_bar.bar(idx - w / 2, v_vals, w, color = '#4ade80', label = 'Stereo 2x16x16 Vision' if stereo else '16x16 Vision')
     ax_bar.bar(idx + w / 2, b_vals, w, color = '#f87171', label = 'Obs-Hidden Vision')
     ymax, ymin = max(1.05, max(v_vals + b_vals) * 1.22), min(0.0, min(v_vals + b_vals) - 0.12)
     ax_bar.set_ylim(ymin, ymax)
@@ -1454,6 +1543,8 @@ def render(
     device = 'auto',
 ):
     agent, pkg = load_vision_agent(checkpoint, device = device)
+    stereo = is_stereo_shape(pkg.get('vision_shape'))
+    stereo_baseline = float(pkg.get('stereo_baseline', STEREO_BASELINE))
     latent = torch.zeros(agent.dim_latent) if agent.has_fixed_latents else None
     if not agent.has_fixed_latents and 'best_latent' in pkg and latent_id == 0:
         latent_id = int(pkg['best_latent'])
@@ -1476,11 +1567,12 @@ def render(
         slalom = layout([(0.46, +0.10), (0.98, -0.06), (1.46, +0.14)]),
     )
 
+    stereo_kw = dict(stereo = stereo, stereo_baseline = stereo_baseline)
     results = {}
     for name, (op, oa) in courses.items():
         frames, trace, summary = rollout_and_render_episode(
             agent, obs_pos = op, obs_active = oa, title = name.upper(),
-            horizon = horizon, latent_id = latent_id, latent = latent, out_mp4 = out / f'avoid_{name}.mp4',
+            horizon = horizon, latent_id = latent_id, latent = latent, out_mp4 = out / f'avoid_{name}.mp4', **stereo_kw,
         )
         results[name] = dict(frames = frames, trace = trace, summary = summary, obs_pos = op, obs_active = oa)
 
@@ -1488,7 +1580,7 @@ def render(
     bf, btr, bs = rollout_and_render_episode(
         agent, obs_pos = slalom_op, obs_active = slalom_oa, title = 'OBS HIDDEN',
         horizon = horizon, latent_id = latent_id, latent = latent,
-        hide_obstacles_in_vision = True, out_mp4 = out / 'avoid_slalom_no_obs_vision.mp4',
+        hide_obstacles_in_vision = True, out_mp4 = out / 'avoid_slalom_no_obs_vision.mp4', **stereo_kw,
     )
     results['slalom_blind'] = dict(frames = bf, trace = btr, summary = bs, obs_pos = slalom_op, obs_active = slalom_oa)
 
@@ -1498,14 +1590,14 @@ def render(
     imageio.mimsave(out / 'vision_vs_no_obs_slalom.mp4', comb, fps = CONTROL_HZ)
 
     eval_h = min(horizon, 460)
-    eval_env = MicroduckVisionAvoidEnv(num_envs = 128, horizon = eval_h, seed = 2026)
+    eval_env = MicroduckVisionAvoidEnv(num_envs = 128, horizon = eval_h, seed = 2026, **stereo_kw)
     vis_m = evaluate_avoidance(eval_env, agent, n_per_group = 32, horizon = eval_h, latent_id = latent_id, latent = latent)
     no_obs_m = evaluate_avoidance(eval_env, agent, n_per_group = 32, horizon = eval_h, latent_id = latent_id, latent = latent, hide_obstacles_in_vision = True)
     bld_m = evaluate_avoidance(eval_env, agent, n_per_group = 32, horizon = eval_h, latent_id = latent_id, latent = latent, blind = True)
     eval_env.close()
 
-    save_storyboard(out / 'storyboard.png', results, vis_m, no_obs_m)
-    summary = dict(vision = vis_m, no_obs_vision = no_obs_m, blinded = bld_m, videos = {k: v['summary'] for k, v in results.items()})
+    save_storyboard(out / 'storyboard.png', results, vis_m, no_obs_m, stereo = stereo)
+    summary = dict(stereo = stereo, vision = vis_m, no_obs_vision = no_obs_m, blinded = bld_m, videos = {k: v['summary'] for k, v in results.items()})
     (out / 'ablation.json').write_text(json.dumps(summary, indent = 2))
     return summary
 
@@ -1518,17 +1610,20 @@ def evaluate_ablation(
     seed = 2026,
 ):
     agent, pkg = load_vision_agent(checkpoint, device = device)
+    use_vision = pkg.get('vision_shape') is not None
+    stereo = is_stereo_shape(pkg.get('vision_shape'))
+    stereo_baseline = float(pkg.get('stereo_baseline', STEREO_BASELINE))
     latent = torch.zeros(agent.dim_latent) if agent.has_fixed_latents else None
     if 'best_latent' in pkg and latent_id == 0:
         latent_id = int(pkg['best_latent'])
 
-    env = MicroduckVisionAvoidEnv(num_envs = 4 * n_per_group, horizon = horizon, seed = seed)
+    env = MicroduckVisionAvoidEnv(num_envs = 4 * n_per_group, horizon = horizon, seed = seed, use_vision = use_vision, stereo = stereo, stereo_baseline = stereo_baseline)
     vis = evaluate_avoidance(env, agent, n_per_group = n_per_group, horizon = horizon, latent_id = latent_id, latent = latent, seed = seed)
     no_obs = evaluate_avoidance(env, agent, n_per_group = n_per_group, horizon = horizon, latent_id = latent_id, latent = latent, hide_obstacles_in_vision = True, seed = seed)
     bld = evaluate_avoidance(env, agent, n_per_group = n_per_group, horizon = horizon, latent_id = latent_id, latent = latent, blind = True, seed = seed)
     env.close()
 
-    res = dict(vision = vis, no_obs_vision = no_obs, blinded = bld)
+    res = dict(stereo = stereo, vision = vis, no_obs_vision = no_obs, blinded = bld)
     print(json.dumps(res, indent = 2))
     return res
 
@@ -1560,6 +1655,11 @@ def train(
     resume_from = '',
     init_from_proprio = '',
     use_vision = True,
+    stereo = True,
+    stereo_baseline = STEREO_BASELINE,
+    stereo_share_params = True,
+    stereo_combine = 'concat',
+    stereo_view_embed = 'add',
     coord_conv = False,
     vision_fusion = 'concat',
     pool_weight = None,
@@ -1584,10 +1684,15 @@ def train(
     )
     env = MicroduckVisionAvoidEnv(
         num_envs = num_envs, horizon = horizon, seed = seed, sgs_kwargs = sgs_kwargs,
-        use_vision = use_vision, obstacles_only = obstacles_only, curriculum = curriculum,
+        use_vision = use_vision, stereo = stereo, stereo_baseline = stereo_baseline,
+        obstacles_only = obstacles_only, curriculum = curriculum,
     )
 
-    vision_kwargs = make_vision_kwargs(coord_conv = coord_conv, vision_fusion = vision_fusion, pool_weight = pool_weight) if use_vision else dict()
+    vision_kwargs = make_vision_kwargs(
+        coord_conv = coord_conv, vision_fusion = vision_fusion, pool_weight = pool_weight,
+        stereo = env.stereo, stereo_share_params = stereo_share_params,
+        stereo_combine = stereo_combine, stereo_view_embed = stereo_view_embed,
+    ) if use_vision else dict()
     agent = build_vision_agent(
         env.obs_dim, env.action_dim,
         num_latents = num_latents, dim_latent = dim_latent, latent_mode = latent_mode,
@@ -1608,10 +1713,14 @@ def train(
     init_msg = init_agent(agent, resume_from, init_from_proprio)
     epo = EPO(agent, episodes_per_latent = episodes_per_latent, max_episode_length = horizon, action_sample_temperature = 1.0)
 
-    vis_desc = f'{VISION_H}x{VISION_W}x{VISION_C} RGB (VisionSimba{"+coord" if coord_conv else ""}/{vision_fusion})' if use_vision else 'NO VISION'
+    if use_vision:
+        eye_desc = f'2x{VISION_H}x{VISION_W}x{VISION_C} Stereo ({stereo_combine}/{"shared" if stereo_share_params else "sep"}/{stereo_view_embed}, B={stereo_baseline:.2f}m)' if env.stereo else f'{VISION_H}x{VISION_W}x{VISION_C} RGB'
+        vis_desc = f'{eye_desc} (VisionSimba{"+coord" if coord_conv else ""}/{vision_fusion})'
+    else:
+        vis_desc = 'NO VISION'
     print(f'[Vision-Avoid] {num_envs} ducks | obs={env.obs_dim} ({env.proprio_dim} proprio + {vis_desc}) | act={env.action_dim} | device={dev} | {init_msg}', flush = True)
 
-    pbar = tqdm(total = total_env_steps, desc = 'Microduck 16x16 Vision Avoid', unit = 'step', unit_scale = True, dynamic_ncols = True)
+    pbar = tqdm(total = total_env_steps, desc = 'Microduck Stereo Vision Avoid' if env.stereo else 'Microduck 16x16 Vision Avoid', unit = 'step', unit_scale = True, dynamic_ncols = True)
     total_steps = cycle = best_latent = 0
     best_score = -float('inf')
     t_start = time.time()
@@ -1659,7 +1768,7 @@ def train(
                     + 0.4 * max(0.0, vis_m['steer_sep']) - 0.8 * vis_m['obs_crash']
                     - 0.7 * vis_m['wall_crash'] - 0.5 * vis_m['fall_rate'] + 0.25 * vis_m['x']
                 )
-                meta_kw = dict(obs_dim = env.obs_dim, vision_shape = env.vision_shape, vision_kwargs = vision_kwargs, best_latent = best_latent)
+                meta_kw = dict(obs_dim = env.obs_dim, vision_shape = env.vision_shape, vision_kwargs = vision_kwargs, best_latent = best_latent, stereo_baseline = env.stereo_baseline)
                 if score > best_score:
                     best_score = score
                     save_checkpoint(agent, save_p, **meta_kw)
@@ -1679,7 +1788,7 @@ def train(
             pbar.update(min(steps_this, max(0, total_env_steps - pbar.n)))
             pbar.set_postfix(c = cycle, ret = f'{mean_ret:+.1f}', g = f'{t_gather:.1f}s', l = f'{t_learn:.1f}s', f = f_mode)
     finally:
-        save_checkpoint(agent, save_p.with_name('ckpt_last.pt'), obs_dim = env.obs_dim, vision_shape = env.vision_shape, vision_kwargs = vision_kwargs, best_latent = best_latent)
+        save_checkpoint(agent, save_p.with_name('ckpt_last.pt'), obs_dim = env.obs_dim, vision_shape = env.vision_shape, vision_kwargs = vision_kwargs, best_latent = best_latent, stereo_baseline = env.stereo_baseline)
         pbar.close()
         env.close()
         print(f'\n[Vision-Avoid] finished {total_steps:,} steps in {time.time() - t_start:.0f}s -> {save_p}')

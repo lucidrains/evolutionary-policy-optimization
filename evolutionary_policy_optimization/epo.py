@@ -2245,7 +2245,7 @@ class EPO(Module):
 
         memories = memories if exists(memories) else []
 
-        rewards_per_latent_episode = torch.zeros((self.num_latents, self.episodes_per_latent), device = self.device)
+        rewards_per_latent_episode = torch.zeros((self.num_latents, self.episodes_per_latent))
 
         rollout_gen = iter(self.rollouts_for_machine(fix_environ_across_latents))
 
@@ -2268,7 +2268,7 @@ class EPO(Module):
                 latent = None
 
             seed = maybe_seed if fix_environ_across_latents else None
-            state, _ = interface_torch_numpy(env.reset_one, device = self.device)(i, seed = seed)
+            state, _ = interface_torch_numpy(env.reset_one, device = 'cpu')(i, seed = seed)
 
             slots[i] = Slot(latent_id, episode_id, latent, state, 0, [])
 
@@ -2290,18 +2290,20 @@ class EPO(Module):
         while num_episodes > 0:
             active = [i for i, slot in enumerate(slots) if exists(slot)]
 
-            obs = stack([slots[i].state for i in active])
+            obs = stack([slots[i].state for i in active]).to(self.device)
             latents = stack([slots[i].latent for i in active]) if self.agent.has_latents else None
 
             actions, log_probs = self.agent.get_actor_actions(obs, latent = latents, sample = True, temperature = self.action_sample_temperature, use_unwrapped_model = True)
             values = self.agent.get_critic_values(obs, latent = latents, use_ema_if_available = True, use_unwrapped_model = True)
 
-            next_obs, rewards, terminated, truncated = env.step_batch(actions.cpu().numpy(), worker_ids = active)[:4]
+            actions_cpu, log_probs_cpu, values_cpu = actions.detach().cpu(), log_probs.detach().cpu(), values.detach().cpu()
 
-            next_states = from_numpy(np.ascontiguousarray(active_rows(next_obs, active))).float().to(self.device)
-            rewards = from_numpy(active_rows(rewards, active)).float().to(self.device)
-            terminated = from_numpy(active_rows(terminated, active)).to(self.device)
-            truncated = from_numpy(active_rows(truncated, active)).to(self.device)
+            next_obs, rewards, terminated, truncated = env.step_batch(actions_cpu.numpy(), worker_ids = active)[:4]
+
+            next_states = from_numpy(np.ascontiguousarray(active_rows(next_obs, active))).float()
+            rewards = from_numpy(np.ascontiguousarray(active_rows(rewards, active))).float()
+            terminated = from_numpy(np.ascontiguousarray(active_rows(terminated, active))).bool()
+            truncated = from_numpy(np.ascontiguousarray(active_rows(truncated, active))).bool()
 
             # DADS / DIAYN intrinsic reward, batched over every active env
 
@@ -2309,20 +2311,38 @@ class EPO(Module):
             time_gap = self.agent.diversity_time_gap
 
             if self.agent.use_diversity_discr and self.agent.has_diversity_discr_warmed_up.item() and time_gap <= 1:
+                next_states_dev = next_states.to(self.device) if time_gap == 1 else None
                 with torch.no_grad():
                     discr = self.agent.unwrap_model(self.agent.diversity_discr)
 
                     if self.agent.has_fixed_latents:
                         # -mse(q(z | s, a, s'), z) - Sharma et al. https://arxiv.org/abs/1907.01657
 
-                        pred = discr(obs, action = actions) if time_gap == 0 else discr(obs, next_states, action = actions)
+                        pred = discr(obs, action = actions) if time_gap == 0 else discr(obs, next_states_dev, action = actions)
                         diversity_rewards = -F.mse_loss(pred, latents, reduction = 'none').mean(dim = -1)
                     else:
-                        logits = discr(obs) if time_gap == 0 else discr(obs, next_states)
+                        logits = discr(obs) if time_gap == 0 else discr(obs, next_states_dev)
                         latent_log_probs = logits.log_softmax(dim = -1)
 
                         latent_ids = tensor([slots[i].latent_id for i in active], device = self.device)
                         diversity_rewards = latent_log_probs.gather(1, latent_ids[:, None]).squeeze(1) + math.log(self.agent.num_latents)
+
+                diversity_rewards = diversity_rewards.detach().cpu()
+
+            terminated_list = terminated.tolist()
+            truncated_list = truncated.tolist()
+
+            bootstrap_indices = [
+                k for k, worker in enumerate(active)
+                if not terminated_list[k] and (truncated_list[k] or slots[worker].time + 1 >= self.max_episode_length)
+            ]
+            bootstrap_values = dict()
+
+            if len(bootstrap_indices) > 0:
+                boot_states = next_states[bootstrap_indices].to(self.device)
+                boot_latents = stack([slots[active[k]].latent for k in bootstrap_indices]) if self.agent.has_latents else None
+                boot_vals = self.agent.get_critic_values(boot_states, latent = boot_latents, use_ema_if_available = True, use_unwrapped_model = True).detach().cpu()
+                bootstrap_values = {k: boot_vals[j] for j, k in enumerate(bootstrap_indices)}
 
             for k, worker in enumerate(active):
                 slot = slots[worker]
@@ -2331,20 +2351,20 @@ class EPO(Module):
 
                 next_state = next_states[k]
 
-                reward, terminated_at, truncated_at = rewards[k], terminated[k], truncated[k]
+                reward, terminated_at, truncated_at = rewards[k], terminated_list[k], truncated_list[k]
 
                 # maybe diversity reward for the latent
 
                 if exists(diversity_rewards):
-                    reward = reward + self.diversity_reward_weight * diversity_rewards[k].item()
+                    reward = reward + self.diversity_reward_weight * diversity_rewards[k]
                 elif self.agent.use_diversity_discr and self.agent.has_diversity_discr_warmed_up.item():
                     # only the discrete > 1 time-gap case falls back to per-transition
 
                     with torch.no_grad():
                         discr = self.agent.unwrap_model(self.agent.diversity_discr)
-                        past_state = slot.memories[-(time_gap - 1)].state if len(slot.memories) >= (time_gap - 1) else state
+                        past_state = (slot.memories[-(time_gap - 1)].state if len(slot.memories) >= (time_gap - 1) else state).to(self.device)
 
-                        logits = discr(rearrange(past_state, '... -> 1 ...'), rearrange(next_state, '... -> 1 ...'))
+                        logits = discr(rearrange(past_state, '... -> 1 ...'), rearrange(next_state.to(self.device), '... -> 1 ...'))
                         latent_log_probs = logits.log_softmax(dim = -1)
                         diversity_reward = latent_log_probs[0, latent_id] + math.log(self.agent.num_latents)
 
@@ -2357,14 +2377,12 @@ class EPO(Module):
                     state,
                     next_state,
                     latent.detach().cpu() if self.agent.has_fixed_latents else tensor(latent_id),
-                    actions[k],
-                    log_probs[k],
+                    actions_cpu[k],
+                    log_probs_cpu[k],
                     reward,
-                    values[k],
-                    terminated_at
+                    values_cpu[k],
+                    terminated[k]
                 )
-
-                memory = Memory(*tuple(t.cpu() for t in memory))
 
                 slot.memories.append(memory)
 
@@ -2381,12 +2399,12 @@ class EPO(Module):
                     continue
 
                 if not terminated_at:
-                    next_value = temp_batch_dim(self.agent.get_critic_values)(next_state, latent = latent, use_ema_if_available = True, use_unwrapped_model = True)
+                    next_value = bootstrap_values[k]
 
                     memory = memory._replace(
                         episode_id = invalid_episode,
-                        reward = next_value.cpu(),
-                        value = next_value.cpu(),
+                        reward = next_value,
+                        value = next_value,
                         done = tensor(True)
                     )
 
@@ -2404,7 +2422,7 @@ class EPO(Module):
 
         return MemoriesAndCumulativeRewards(
             memories = memories,
-            cumulative_rewards = rewards_per_latent_episode
+            cumulative_rewards = rewards_per_latent_episode.to(self.device)
         )
 
     def forward(
